@@ -207,6 +207,11 @@ struct Clip: Identifiable {
 
 final class History: ObservableObject {
     @Published var clips: [Clip] = []
+    @Published private(set) var pinned: Set<UUID> = []
+    @Published private(set) var historyLimit = 40
+    @Published var limitHint: String?
+    static let limits = [10, 20, 40, 80]
+    var changeHistoryLimit: (Int) -> Void = { _ in }
     @Published var query = ""
     @Published var filter: Kind?
     @Published var selected: UUID?
@@ -235,22 +240,63 @@ final class History: ObservableObject {
 
     var visible: [Clip] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return clips.filter {
+        let ordered = clips.filter { pinned.contains($0.id) } + clips.filter { !pinned.contains($0.id) }
+        return ordered.filter {
             (filter == nil || $0.kind == filter) &&
             (q.isEmpty || $0.title.localizedCaseInsensitiveContains(q) || $0.detail.localizedCaseInsensitiveContains(q))
         }
     }
 
-    func toggle() {
-        if recording {
-            timer?.invalidate(); timer = nil; recording = false; denied = false
-        } else {
-            feedback = nil
-            lastChange = board.changeCount
-            recording = true
-            timer = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in self?.poll() }
-            RunLoop.main.add(timer!, forMode: .common)
+    func start() {
+        guard !recording else { return }
+        lastChange = board.changeCount
+        recording = true
+        let timer = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in self?.poll() }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        recording = false
+        denied = false
+    }
+
+    func togglePinned(_ id: UUID) {
+        guard clips.contains(where: { $0.id == id }) else { return }
+        if pinned.contains(id) { pinned.remove(id) }
+        else { pinned.insert(id) }
+        limitHint = nil
+    }
+
+    @discardableResult func setLimit(_ value: Int) -> Bool {
+        guard Self.limits.contains(value) else { return false }
+        guard value >= pinned.count else {
+            limitHint = "Сначала открепи часть записей. Закреплённых: \(pinned.count)."
+            return false
         }
+        limitHint = nil
+        historyLimit = value
+        trim()
+        return true
+    }
+
+    private func trim() {
+        let fixed = clips.filter { pinned.contains($0.id) }
+        var budget = 64 * 1024 * 1024 - fixed.reduce(0) { $0 + $1.size }
+        var slots = historyLimit - fixed.count
+        var kept = Set(fixed.map(\.id))
+        for entry in clips where !pinned.contains(entry.id) {
+            guard slots > 0 else { break }
+            if entry.size <= budget {
+                kept.insert(entry.id)
+                budget -= entry.size
+                slots -= 1
+            }
+        }
+        clips.removeAll { !kept.contains($0.id) }
+        if !visible.contains(where: { $0.id == selected }) { resetSelection() }
     }
 
     func poll() {
@@ -266,17 +312,10 @@ final class History: ObservableObject {
         guard before == board.changeCount else { return }
         lastChange = before
         guard let clip else { return }
+        if clips.contains(where: { $0.digest == clip.digest && pinned.contains($0.id) }) { return }
         clips.removeAll { $0.digest == clip.digest }
         clips.insert(clip, at: 0)
-        var bytes = 0
-        var limit = 0
-        for entry in clips.prefix(40) {
-            bytes += entry.size
-            if bytes > 64 * 1024 * 1024 { break }
-            limit += 1
-        }
-        if clips.count > limit { clips.removeLast(clips.count - limit) }
-        if !visible.contains(where: { $0.id == selected }) { resetSelection() }
+        trim()
     }
 
     func resetSelection() { selected = visible.first?.id }
@@ -297,8 +336,11 @@ final class History: ObservableObject {
         } else { feedback = "Не получилось вернуть запись в буфер." }
         return success
     }
-    func remove(_ id: UUID) { clips.removeAll { $0.id == id }; if selected == id { resetSelection() } }
-    func clear() { clips.removeAll(); selected = nil; lastChange = board.changeCount }
+    func remove(_ id: UUID) {
+        pinned.remove(id); limitHint = nil
+        clips.removeAll { $0.id == id }; if selected == id { resetSelection() }
+    }
+    func clear() { pinned.removeAll(); limitHint = nil; clips.removeAll(); selected = nil; lastChange = board.changeCount }
 }
 
 struct DeckView: View {
@@ -313,7 +355,7 @@ struct DeckView: View {
             if state.settingsOpen {
                 settings
             } else {
-                if state.recording || !state.clips.isEmpty { tools }
+                tools
                 content
                 footer
             }
@@ -407,6 +449,15 @@ struct DeckView: View {
             }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                 .background(surface, in: RoundedRectangle(cornerRadius: 11))
             VStack(alignment: .leading, spacing: 8) {
+                Text("История").font(.system(size: 14, weight: .semibold))
+                Picker("Лимит записей", selection: Binding(get: { state.historyLimit }, set: state.changeHistoryLimit)) {
+                    ForEach(History.limits, id: \.self) { limit in Text("\(limit)").tag(limit) }
+                }.pickerStyle(.menu)
+                Text(state.limitHint ?? "Закреплённые записи входят в лимит и хранятся до выхода из ClipDeck.")
+                    .font(.system(size: 12)).foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
+            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .background(surface, in: RoundedRectangle(cornerRadius: 11))
+            VStack(alignment: .leading, spacing: 8) {
                 Text("Обновления").font(.system(size: 14, weight: .semibold))
                 Toggle("Проверять автоматически", isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic))
                     .toggleStyle(.switch).tint(accent)
@@ -476,13 +527,6 @@ struct DeckView: View {
                 Text(emptyTitle).font(.system(size: 17, weight: .semibold))
                 Text(emptyDetail).font(.system(size: 13)).foregroundStyle(muted)
                     .multilineTextAlignment(.center).lineSpacing(4).frame(maxWidth: 326)
-                if !state.recording && state.clips.isEmpty {
-                    Button { state.toggle() } label: {
-                        Text("Включить историю").font(.system(size: 13, weight: .bold))
-                            .padding(.horizontal, 17).frame(height: 38)
-                            .foregroundStyle(ink).background(accent, in: RoundedRectangle(cornerRadius: 9))
-                    }.buttonStyle(.plain).padding(.top, 3)
-                }
             }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(.horizontal, 21)
         } else {
             ScrollViewReader { proxy in
@@ -499,18 +543,20 @@ struct DeckView: View {
     private var emptyTitle: String {
         if state.denied { return "Доступ к буферу отключён" }
         if !state.clips.isEmpty { return "Ничего не найдено" }
-        return state.recording ? "Здесь появятся копии" : "Буфер под рукой"
+        return "Здесь появятся копии"
     }
     private var emptyDetail: String {
         if state.denied { return "Разреши ClipDeck читать буфер в системных настройках macOS." }
         if !state.clips.isEmpty { return "Попробуй другой запрос или переключи фильтр на «Всё»." }
-        if state.recording { return "Скопируй текст, фото, ссылку или файл в другом приложении. Новая запись появится здесь." }
-        return "Запоминает только новые копии после включения. История хранится в памяти и исчезает при выходе."
+        return "Скопируй текст, фото, ссылку или файл в другом приложении. Новая запись появится здесь."
     }
 
     private func row(_ entry: Clip) -> some View {
         let active = entry.id == state.selected
-        return Button { state.selectEntry(entry) } label: {
+        let pinned = state.pinned.contains(entry.id)
+        let pinLabel = pinned ? "Открепить" : "Закрепить"
+        return HStack(spacing: 0) {
+        Button { state.selectEntry(entry) } label: {
             HStack(alignment: .center, spacing: 11) {
                 Group {
                     if let preview = entry.preview {
@@ -535,14 +581,24 @@ struct DeckView: View {
                 if active { Image(systemName: "return").font(.system(size: 12)).foregroundStyle(accent).accessibilityHidden(true) }
             }
             .padding(9).frame(minHeight: 64)
-            .background(active ? accent.opacity(0.11) : surface, in: RoundedRectangle(cornerRadius: 11))
-            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(active ? accent.opacity(0.7) : .white.opacity(0.08)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(active ? .isSelected : [])
         .help(state.autoPaste && state.canAutoPaste ? "Вставить в предыдущее приложение" : "Вернуть в буфер для ⌘V")
-        .contextMenu { Button("Удалить из истории", role: .destructive) { state.remove(entry.id) } }
+        Button { state.togglePinned(entry.id) } label: {
+            Image(systemName: pinned ? "pin.fill" : "pin")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(pinned ? accent : muted)
+                .frame(width: 39, height: 42).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(pinLabel).accessibilityLabel(pinLabel)
+        }
+        .background(active ? accent.opacity(0.11) : surface, in: RoundedRectangle(cornerRadius: 11))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(active ? accent.opacity(0.7) : .white.opacity(0.08)).allowsHitTesting(false))
+        .contextMenu {
+            Button(pinLabel) { state.togglePinned(entry.id) }
+            Button("Удалить из истории", role: .destructive) { state.remove(entry.id) }
+        }
     }
 
     private var footer: some View {
@@ -554,12 +610,8 @@ struct DeckView: View {
             HStack(spacing: 8) {
                 Circle().fill(state.recording && !state.denied ? accent : muted)
                     .frame(width: 6, height: 6).accessibilityHidden(true)
-                Text(state.denied ? "Нет доступа" : (state.recording ? "Запись идёт" : "На паузе"))
+                Text(state.denied ? "Нет доступа" : "\(state.clips.count)/\(state.historyLimit) записей")
                     .font(.system(size: 11, weight: .semibold)).foregroundStyle(muted)
-                if state.recording || !state.clips.isEmpty {
-                    Button(state.recording ? "Пауза" : "Возобновить") { state.toggle() }
-                        .font(.system(size: 11, weight: .semibold)).buttonStyle(.plain).foregroundStyle(accent)
-                }
                 Spacer()
                 if !state.clips.isEmpty {
                     Button("Очистить") { state.confirmClear = true }
@@ -578,12 +630,44 @@ struct DeckView: View {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+struct UpdatePanelView: View {
+    @ObservedObject var updates: UpdateChecker
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Обновления ClipDeck", systemImage: "arrow.triangle.2.circlepath")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(.white)
+            Text("Установлена версия \(AppInfo.version)")
+                .font(.system(size: 12)).foregroundStyle(muted)
+            HStack(spacing: 9) {
+                if updates.isChecking { ProgressView().controlSize(.small) }
+                Text(updates.status).font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            HStack {
+                Button("Проверить снова") { updates.check() }
+                    .disabled(updates.isChecking)
+                Spacer()
+                if let url = updates.url { Link("Открыть на GitHub", destination: url).foregroundStyle(accent) }
+            }
+        }
+        .padding(19)
+        .frame(width: 355, height: 175)
+        .background(ink)
+        .preferredColorScheme(.dark)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model = History()
     let updates = UpdateChecker(current: AppInfo.version)
     var updateMenuItem: NSMenuItem?
     var window: NSWindow!
     weak var aboutPanel: NSWindow?
+    var updatePanel: NSPanel?
+    var appActivationObserver: NSObjectProtocol?
     var status: NSStatusItem!
     var hotKey: EventHotKeyRef?
     var activeShortcut: Shortcut?
@@ -598,10 +682,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var pointerTimer: Timer?
     var pointerExit = PointerExit()
     let dismissPref = "ClipDeck.dismissMode.v1"
+    let historyLimitPref = "ClipDeck.historyLimit.v1"
     var previous: NSRunningApplication?
     let dismissTest = CommandLine.arguments.contains("--dismiss-test")
+    let updateTest = CommandLine.arguments.contains("--update-panel-test")
     let aboutTest = CommandLine.arguments.contains("--about-test")
-    var isSmoke: Bool { dismissTest || aboutTest || CommandLine.arguments.contains("--smoke-test") }
+    var isSmoke: Bool { updateTest || dismissTest || aboutTest || CommandLine.arguments.contains("--smoke-test") }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.close = { [weak self] in self?.hide() }
@@ -610,6 +696,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.resetKey = { [weak self] in self?.setShortcut(.standard) }
         model.about = { [weak self] in self?.showAbout() }
         model.changeDismissMode = { [weak self] in self?.setDismissMode($0) }
+        model.changeHistoryLimit = { [weak self] value in
+            guard let self, self.model.setLimit(value), !self.isSmoke else { return }
+            self.defaults.set(value, forKey: self.historyLimitPref)
+        }
+        if !isSmoke { model.setLimit(defaults.integer(forKey: historyLimitPref)) }
         if !isSmoke, let saved = defaults.string(forKey: dismissPref), let mode = DismissMode(rawValue: saved) {
             model.dismissMode = mode
         }
@@ -619,10 +710,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: "Открыть ClipDeck", action: #selector(show), keyEquivalent: "")
         menu.addItem(withTitle: "Настройки ClipDeck…", action: #selector(showSettings), keyEquivalent: ",")
-        menu.addItem(withTitle: "Включить / приостановить запись", action: #selector(toggleRecording), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "О ClipDeck", action: #selector(showAbout), keyEquivalent: "")
-        updateMenuItem = menu.addItem(withTitle: "Проверить обновления…", action: #selector(openUpdates), keyEquivalent: "")
+        updateMenuItem = menu.addItem(withTitle: "Проверить обновления…", action: #selector(AppDelegate.openUpdates), keyEquivalent: "")
         menu.addItem(withTitle: "Выйти из ClipDeck", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.items.forEach { if $0.action != #selector(NSApplication.terminate(_:)) { $0.target = self } }
         status.menu = menu
@@ -630,6 +720,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = NSHostingController(rootView: DeckView(state: model, updates: updates))
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: deckWidth, height: deckHeight),
                           styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        window.delegate = self
+        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            if let front = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                self?.dismissForOutsideInteraction()
+            }
+        }
         window.title = "ClipDeck"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -671,7 +770,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return nil
         }
-        if dismissTest {
+        if updateTest {
+            if let path = CommandLine.arguments.last, path != "--update-panel-test" {
+                let dir = URL(fileURLWithPath: path, isDirectory: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    if let item = menu.items.firstIndex(where: { $0.action == #selector(AppDelegate.openUpdates) }) { menu.performActionForItem(at: item) }
+                    let started = self.updates.isChecking
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        let passed = started && !self.model.settingsOpen && self.updatePanel?.isVisible == true
+                        if let view = self.updatePanel?.contentView,
+                           let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                            view.cacheDisplay(in: view.bounds, to: bitmap)
+                            try? bitmap.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("updates.png"))
+                        }
+                        let result = passed ? "OK | menu starts check, independent panel visible, settings closed" : "FAIL"
+                        try? Data(result.utf8).write(to: dir.appendingPathComponent("result.txt"))
+                        NSApp.terminate(nil)
+                    }
+                }
+            } else { NSApp.terminate(nil) }
+        } else if dismissTest {
             if let path = CommandLine.arguments.last, path != "--dismiss-test" {
                 let dir = URL(fileURLWithPath: path, isDirectory: true)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
@@ -680,7 +798,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let inside = NSPoint(x: bounds.midX, y: bounds.midY)
                     let outside = NSPoint(x: bounds.minX - 20, y: bounds.midY)
                     self.model.settingsOpen = false
-                    self.considerOutsideClick(at: inside)
                     let ignoresInside = self.window.isVisible
                     let monitorInstalled = self.outsideClickMonitor != nil
                     self.model.settingsOpen = true
@@ -689,17 +806,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         view.cacheDisplay(in: view.bounds, to: bitmap)
                         try? bitmap.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("settings.png"))
                     }
-                    self.considerOutsideClick(at: outside)
+                    self.dismissForOutsideInteraction()
                     let settingsProtected = self.window.isVisible
                     self.model.settingsOpen = false
                     self.considerPointer(at: outside, now: 0)
                     let clickIgnoresHover = self.window.isVisible
-                    self.considerOutsideClick(at: outside)
+                    self.dismissForOutsideInteraction()
                     let clickHides = !self.window.isVisible
                     let monitorsDisabled = self.outsideClickMonitor == nil
                     self.setDismissMode(.pointerExit)
                     self.show()
-                    self.considerOutsideClick(at: outside)
+                    self.dismissForOutsideInteraction()
                     self.considerPointer(at: outside, now: 0)
                     let waitsForEntry = self.window.isVisible
                     self.considerPointer(at: inside, now: 1)
@@ -707,12 +824,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let allowsBriefExit = self.window.isVisible
                     self.considerPointer(at: outside, now: 2.5)
                     let hoverHides = !self.window.isVisible && self.pointerTimer == nil
-                    let passed = ignoresInside && monitorInstalled && settingsProtected && clickIgnoresHover &&
-                        clickHides && monitorsDisabled && waitsForEntry && allowsBriefExit && hoverHides
-                    let report = "OK | inside click, outside click, settings protection, pointer exit, monitor cleanup"
-                    let detail = "inside=\(ignoresInside) monitor=\(monitorInstalled) settings=\(settingsProtected) clickIgnoresHover=\(clickIgnoresHover) click=\(clickHides) cleanup=\(monitorsDisabled) waits=\(waitsForEntry) brief=\(allowsBriefExit) hover=\(hoverHides)"
-                    try? Data((passed ? report : "FAIL \(detail)").utf8).write(to: dir.appendingPathComponent("result.txt"))
-                    NSApp.terminate(nil)
+                    self.setDismissMode(.outsideClick)
+                    self.show()
+                    let focusFixture = NSWindow(contentRect: NSRect(x: bounds.maxX, y: bounds.minY, width: 120, height: 80),
+                                                styleMask: [.titled], backing: .buffered, defer: false)
+                    focusFixture.title = "ClipDeck focus test"
+                    focusFixture.isReleasedWhenClosed = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        let wasKey = self.window.isKeyWindow
+                        focusFixture.level = .floating
+                        focusFixture.makeKeyAndOrderFront(nil)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            let focusHides = !self.window.isVisible
+                            let passed = ignoresInside && monitorInstalled && settingsProtected && clickIgnoresHover &&
+                                clickHides && monitorsDisabled && waitsForEntry && allowsBriefExit && hoverHides && focusHides
+                            let detail = "monitor=\(monitorInstalled), settings=\(settingsProtected), click=\(clickHides), hover=\(hoverHides), native focus loss=\(focusHides), wasKey=\(wasKey), fixtureKey=\(focusFixture.isKeyWindow)"
+                            try? Data((passed ? "OK \(detail)" : "FAIL \(detail)").utf8).write(to: dir.appendingPathComponent("result.txt"))
+                            focusFixture.close()
+                            NSApp.terminate(nil)
+                        }
+                    }
                 }
             } else { NSApp.terminate(nil) }
         } else if aboutTest {
@@ -763,6 +894,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } else { NSApp.terminate(nil) }
         } else {
+            model.start()
             updates.changed = { [weak self] in self?.reflectUpdate() }
             updates.start()
             show()
@@ -770,8 +902,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func openUpdates() {
-        if let page = updates.url { NSWorkspace.shared.open(page) }
-        else { showSettings(); updates.check() }
+        let panel: NSPanel
+        if let existing = updatePanel { panel = existing }
+        else {
+            panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 355, height: 175),
+                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            panel.title = "Обновления ClipDeck"
+            panel.appearance = NSAppearance(named: .darkAqua)
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.level = .floating
+            panel.contentViewController = NSHostingController(rootView: UpdatePanelView(updates: updates))
+            updatePanel = panel
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if !panel.isVisible { panel.center() }
+        panel.makeKeyAndOrderFront(nil)
+        updates.check()
     }
 
     private func reflectUpdate() {
@@ -783,8 +930,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) {
-        // Use native focus loss as a fallback when an outside click activates another app.
-        if NSEvent.pressedMouseButtons != 0 { considerOutsideClick(at: NSEvent.mouseLocation) }
+        dismissForOutsideInteraction()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        // Defer until AppKit finishes changing the key window.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.window.isKeyWindow else { return }
+            self.dismissForOutsideInteraction()
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -818,7 +973,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.capturingKey = false
         model.keyHint = nil
     }
-    @objc func toggleRecording() { model.toggle(); show() }
     @objc func show() {
         guard window != nil else { return }
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -844,7 +998,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         previous = nil
     }
     private var canDismissHistory: Bool {
-        window.isVisible && !model.settingsOpen && !model.confirmClear && aboutPanel?.isVisible != true
+        window.isVisible && !model.settingsOpen && !model.confirmClear &&
+            window.attachedSheet == nil && aboutPanel?.isVisible != true
     }
 
     private func setDismissMode(_ mode: DismissMode) {
@@ -859,9 +1014,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .outsideClick:
             outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
                 matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-            ) { [weak self] event in
-                let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
-                self?.considerOutsideClick(at: point)
+            ) { [weak self] _ in
+                // A global monitor only receives events sent to other apps.
+                // No coordinates or button-state sampling is needed.
+                self?.dismissForOutsideInteraction()
             }
         case .pointerExit:
             let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
@@ -879,9 +1035,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pointerExit = PointerExit()
     }
 
-    private func considerOutsideClick(at point: NSPoint) {
-        guard model.dismissMode == .outsideClick, canDismissHistory, !window.frame.contains(point) else { return }
-        // The original click still goes to its target; don't activate the previous app over it.
+    private func dismissForOutsideInteraction() {
+        guard model.dismissMode == .outsideClick, canDismissHistory else { return }
+        // The original click still goes to its target; don't steal focus back.
         hide(returnToPrevious: false)
     }
 
@@ -996,7 +1152,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationWillTerminate(_ notification: Notification) {
+        model.stop()
         updates.stop()
+        if let appActivationObserver { NSWorkspace.shared.notificationCenter.removeObserver(appActivationObserver) }
         stopDismissMonitoring()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let hook { RemoveEventHandler(hook) }
@@ -1016,7 +1174,7 @@ func selfTest() {
         precondition(clipBoard.writeObjects([item]))
     }
     set([(.string, "Не читать старый буфер")])
-    history.toggle()
+    history.start()
     history.poll()
     precondition(history.clips.isEmpty)
     set([(.string, "Тест архива"), (.rtf, "{\\rtf1 test}")])
@@ -1063,13 +1221,29 @@ func selfTest() {
     precondition(history.visible.count == 1)
     history.filter = .image
     precondition(history.visible.isEmpty)
-    history.toggle()
+    history.stop()
     set([(.string, "Пауза")])
     history.poll()
     precondition(history.clips.count == 4)
     history.clear()
     precondition(history.clips.isEmpty && clipBoard.string(forType: .string) == "Пауза")
-    print("PASS: start/pause, private-type skip, text+RTF, URL, PNG preview+restore, multi-file restore, dedup, search, filter, clear")
+    history.query = ""
+    history.filter = nil
+    precondition(history.setLimit(10))
+    history.start()
+    set([(.string, "Important pinned fixture")]); history.poll()
+    let pin = history.clips.first!.id
+    history.togglePinned(pin)
+    for index in 1...14 { set([(.string, "Fixture \(index)")]); history.poll() }
+    precondition(history.clips.count == 10 && history.visible.first?.id == pin)
+    set([(.string, "Important pinned fixture")]); history.poll()
+    precondition(history.visible.first?.id == pin && history.pinned == Set([pin]))
+    history.togglePinned(pin)
+    set([(.string, "One more fixture")]); history.poll()
+    precondition(!history.clips.contains(where: { $0.id == pin }))
+    let nextSession = History(board: clipBoard)
+    precondition(nextSession.clips.isEmpty && nextSession.pinned.isEmpty)
+    print("PASS: default-session startup policy, private-type skip, text+RTF, URL, image/file restore, dedup, search, clear, history limit, pin retention, reset on restart")
 }
 
 if CommandLine.arguments.contains("--self-test") {
@@ -1078,7 +1252,7 @@ if CommandLine.arguments.contains("--self-test") {
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate
-    app.setActivationPolicy(.accessory)
+    app.setActivationPolicy(delegate.dismissTest ? .regular : .accessory)
     app.run()
     withExtendedLifetime(delegate) {}
 }
