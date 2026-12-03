@@ -303,6 +303,7 @@ final class History: ObservableObject {
 
 struct DeckView: View {
     @ObservedObject var state: History
+    @ObservedObject var updates: UpdateChecker
     @FocusState private var searchFocused: Bool
     private let clock = Date.FormatStyle(date: .omitted, time: .shortened)
 
@@ -403,6 +404,19 @@ struct DeckView: View {
                         }
                     }.buttonStyle(.plain).foregroundStyle(accent)
                 }
+            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .background(surface, in: RoundedRectangle(cornerRadius: 11))
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Обновления").font(.system(size: 14, weight: .semibold))
+                Toggle("Проверять автоматически", isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic))
+                    .toggleStyle(.switch).tint(accent)
+                Text(updates.status).font(.system(size: 12)).foregroundStyle(muted)
+                HStack {
+                    Button("Проверить сейчас") { updates.check() }
+                        .buttonStyle(.plain).foregroundStyle(accent).disabled(updates.isChecking)
+                    Spacer()
+                    if let url = updates.url { Link("Открыть GitHub", destination: url).foregroundStyle(accent) }
+                }.font(.system(size: 12, weight: .semibold))
             }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                 .background(surface, in: RoundedRectangle(cornerRadius: 11))
                 }
@@ -566,6 +580,8 @@ struct DeckView: View {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = History()
+    let updates = UpdateChecker(current: AppInfo.version)
+    var updateMenuItem: NSMenuItem?
     var window: NSWindow!
     weak var aboutPanel: NSWindow?
     var status: NSStatusItem!
@@ -606,11 +622,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Включить / приостановить запись", action: #selector(toggleRecording), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "О ClipDeck", action: #selector(showAbout), keyEquivalent: "")
+        updateMenuItem = menu.addItem(withTitle: "Проверить обновления…", action: #selector(openUpdates), keyEquivalent: "")
         menu.addItem(withTitle: "Выйти из ClipDeck", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.items.forEach { if $0.action != #selector(NSApplication.terminate(_:)) { $0.target = self } }
         status.menu = menu
 
-        let controller = NSHostingController(rootView: DeckView(state: model))
+        let controller = NSHostingController(rootView: DeckView(state: model, updates: updates))
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: deckWidth, height: deckHeight),
                           styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = "ClipDeck"
@@ -745,7 +762,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     NSApp.terminate(nil)
                 }
             } else { NSApp.terminate(nil) }
-        } else { show() }
+        } else {
+            updates.changed = { [weak self] in self?.reflectUpdate() }
+            updates.start()
+            show()
+        }
+    }
+
+    @objc func openUpdates() {
+        if let page = updates.url { NSWorkspace.shared.open(page) }
+        else { showSettings(); updates.check() }
+    }
+
+    private func reflectUpdate() {
+        updateMenuItem?.title = updates.isAvailable ? updates.status + "…" : "Проверить обновления…"
+        status.length = updates.isAvailable ? NSStatusItem.variableLength : NSStatusItem.squareLength
+        status.button?.title = updates.isAvailable ? "↑" : ""
+        status.button?.imagePosition = updates.isAvailable ? .imageLeft : .imageOnly
+        status.button?.toolTip = updates.isAvailable ? "ClipDeck: " + updates.status : "ClipDeck"
     }
 
     func applicationDidResignActive(_ notification: Notification) {
@@ -962,6 +996,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationWillTerminate(_ notification: Notification) {
+        updates.stop()
         stopDismissMonitoring()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let hook { RemoveEventHandler(hook) }
@@ -970,6 +1005,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 func selfTest() {
+    testUpdateVersion()
     let clipBoard = NSPasteboard.withUniqueName()
     defer { clipBoard.releaseGlobally() }
     let history = History(board: clipBoard)
