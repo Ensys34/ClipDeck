@@ -1,0 +1,13 @@
+**/build/
+**/build-*/
+**/build.noindex/
+**/dist/
+*.dmg
+*.zip
+*.exe
+*.pdb
+.DS_Store
+.env
+.env.*
+*.pem
+*.p12
