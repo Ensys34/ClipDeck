@@ -228,6 +228,7 @@ final class History: ObservableObject {
     @Published var autoPaste = false
     @Published var canAutoPaste = false
     var changeAutoPaste: (Bool) -> Void = { _ in }
+    var authorizeAutoPaste: () -> Void = {}
     var resetKey: () -> Void = {}
     var about: () -> Void = {}
     var selectEntry: (Clip) -> Void = { _ in }
@@ -604,6 +605,10 @@ struct DeckView: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let feedback = state.feedback { Text(feedback).font(.caption).foregroundStyle(.orange) }
+            if state.autoPaste && !state.canAutoPaste {
+                Button("Разрешить автовставку") { state.authorizeAutoPaste() }
+                    .buttonStyle(.plain).font(.system(size: 12, weight: .semibold)).foregroundStyle(accent)
+            }
             if state.hotkey.isEmpty {
                 Text("Сочетание занято. Открой историю из меню ClipDeck.").font(.caption).foregroundStyle(.orange)
             }
@@ -684,6 +689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let dismissPref = "ClipDeck.dismissMode.v1"
     let historyLimitPref = "ClipDeck.historyLimit.v1"
     var previous: NSRunningApplication?
+    var lastExternalApp: NSRunningApplication?
     let dismissTest = CommandLine.arguments.contains("--dismiss-test")
     let updateTest = CommandLine.arguments.contains("--update-panel-test")
     let aboutTest = CommandLine.arguments.contains("--about-test")
@@ -693,6 +699,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.close = { [weak self] in self?.hide() }
         model.selectEntry = { [weak self] in self?.choose($0) }
         model.changeAutoPaste = { [weak self] in self?.setAutoPaste($0) }
+        model.authorizeAutoPaste = { [weak self] in self?.authorizeAutoPaste() }
         model.resetKey = { [weak self] in self?.setShortcut(.standard) }
         model.about = { [weak self] in self?.showAbout() }
         model.changeDismissMode = { [weak self] in self?.setDismissMode($0) }
@@ -726,6 +733,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ) { [weak self] notification in
             if let front = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                if front.bundleIdentifier != Bundle.main.bundleIdentifier {
+                    self?.lastExternalApp = front
+                }
                 self?.dismissForOutsideInteraction()
             }
         }
@@ -975,9 +985,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func show() {
         guard window != nil else { return }
-        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
             previous = front
+            lastExternalApp = front
+        } else if previous == nil, let lastExternalApp, !lastExternalApp.isTerminated {
+            previous = lastExternalApp
         }
+        model.feedback = nil
         pasteAttempt = UUID()
         model.poll()
         if !window.isVisible || !window.isKeyWindow {
@@ -994,9 +1010,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.settingsOpen = false
         model.capturingKey = false
         window.orderOut(nil)
-        if returnToPrevious, NSApp.isActive, let previous, !previous.isTerminated { previous.activate(options: []) }
+        if returnToPrevious, let previous { yieldFocus(to: previous) }
         previous = nil
     }
+    private func yieldFocus(to target: NSRunningApplication) {
+        guard !target.isTerminated && target.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        if #available(macOS 14.0, *) { NSApp.yieldActivation(to: target) }
+        _ = target.activate(options: [])
+    }
+
     private var canDismissHistory: Bool {
         window.isVisible && !model.settingsOpen && !model.confirmClear &&
             window.attachedSheet == nil && aboutPanel?.isVisible != true
@@ -1117,19 +1139,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !isSmoke { defaults.set(on, forKey: pastePref) }
         if on && !isSmoke && !CGPreflightPostEventAccess() { _ = CGRequestPostEventAccess() }
         model.canAutoPaste = on && CGPreflightPostEventAccess()
+        model.feedback = nil
+    }
+
+    private func authorizeAutoPaste() {
+        guard model.autoPaste, !isSmoke else { return }
+        if CGPreflightPostEventAccess() || CGRequestPostEventAccess() {
+            model.canAutoPaste = true
+            model.feedback = nil
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func choose(_ clip: Clip) {
-        let destination = previous
+        let destination = previous ?? lastExternalApp
         let permitted = model.autoPaste && CGPreflightPostEventAccess()
         model.canAutoPaste = permitted
+        model.feedback = nil
         guard model.restore(clip, dismiss: false) else { return }
+        if model.autoPaste && !permitted {
+            model.feedback = "Запись в буфере, но macOS не разрешила автовставку. Вручную: Esc, затем ⌘V."
+            return
+        }
+        if permitted && (destination == nil || destination?.isTerminated == true) {
+            model.feedback = "Запись в буфере. Открой поле ввода и вставь через ⌘V."
+            return
+        }
         let change = NSPasteboard.general.changeCount
         let token = UUID()
         pasteAttempt = token
-        hide()
-        if permitted, let destination, !destination.isTerminated {
-            postPaste(to: destination, change: change, token: token, remaining: 7)
+        if permitted, let destination {
+            // Yield while ClipDeck is still the active app, before ordering its window out.
+            yieldFocus(to: destination)
+            hide(returnToPrevious: false)
+            postPaste(to: destination, change: change, token: token, remaining: 12)
+        } else {
+            hide()
         }
     }
 
@@ -1248,6 +1294,10 @@ func selfTest() {
 
 if CommandLine.arguments.contains("--self-test") {
     selfTest()
+} else if let flag = CommandLine.arguments.firstIndex(of: "--paste-permission-test"),
+          CommandLine.arguments.indices.contains(flag + 1) {
+    let output = CGPreflightPostEventAccess() ? "granted" : "not-granted"
+    try Data(output.utf8).write(to: URL(fileURLWithPath: CommandLine.arguments[flag + 1]), options: .atomic)
 } else {
     let app = NSApplication.shared
     let delegate = AppDelegate()
