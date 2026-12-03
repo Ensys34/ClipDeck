@@ -363,6 +363,82 @@ final class History: ObservableObject {
     func clear() { pinned.removeAll(); limitHint = nil; clips.removeAll(); selected = nil; lastChange = board.changeCount }
 }
 
+private final class FirstClickButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+private final class CardTargets: NSView {
+    let selectButton = FirstClickButton()
+    let pinButton = FirstClickButton()
+    var select: () -> Void = {}
+    var togglePin: () -> Void = {}
+    var copy: () -> Void = {}
+    var remove: () -> Void = {}
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        for button in [selectButton, pinButton] {
+            button.title = ""
+            button.isBordered = false
+            button.isTransparent = true
+            button.target = self
+            button.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(button)
+        }
+        selectButton.action = #selector(selectEntry)
+        pinButton.action = #selector(pinEntry)
+        NSLayoutConstraint.activate([
+            selectButton.leadingAnchor.constraint(equalTo: leadingAnchor),
+            selectButton.trailingAnchor.constraint(equalTo: trailingAnchor),
+            selectButton.topAnchor.constraint(equalTo: topAnchor),
+            selectButton.bottomAnchor.constraint(equalTo: bottomAnchor),
+            pinButton.trailingAnchor.constraint(equalTo: trailingAnchor),
+            pinButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            pinButton.widthAnchor.constraint(equalToConstant: 40),
+            pinButton.heightAnchor.constraint(equalToConstant: 44)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+    @objc func selectEntry() { select() }
+    @objc func pinEntry() { togglePin() }
+    @objc func copyEntry() { copy() }
+    @objc func removeEntry() { remove() }
+
+    func labels(entry: String, pin: String, help: String) {
+        selectButton.setAccessibilityLabel(entry)
+        selectButton.setAccessibilityHelp(help)
+        pinButton.setAccessibilityLabel(pin)
+        pinButton.toolTip = pin
+        let menu = NSMenu()
+        for (title, action) in [("Скопировать без вставки", #selector(copyEntry)),
+                                 (pin, #selector(pinEntry)), ("Удалить из истории", #selector(removeEntry))] {
+            menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+        selectButton.menu = menu
+        pinButton.menu = menu
+    }
+}
+
+private struct CardHitLayer: NSViewRepresentable {
+    let title: String
+    let pin: String
+    let help: String
+    let onSelect: () -> Void
+    let onPin: () -> Void
+    let onCopy: () -> Void
+    let onRemove: () -> Void
+
+    func makeNSView(context: Context) -> CardTargets { CardTargets(frame: .zero) }
+    func updateNSView(_ view: CardTargets, context: Context) {
+        view.select = onSelect
+        view.togglePin = onPin
+        view.copy = onCopy
+        view.remove = onRemove
+        view.labels(entry: title, pin: pin, help: help)
+    }
+}
+
 struct DeckView: View {
     @ObservedObject var state: History
     @ObservedObject var updates: UpdateChecker
@@ -575,50 +651,43 @@ struct DeckView: View {
         let active = entry.id == state.selected
         let pinned = state.pinned.contains(entry.id)
         let pinLabel = pinned ? "Открепить" : "Закрепить"
-        return HStack(spacing: 0) {
-        Button { state.selectEntry(entry) } label: {
-            HStack(alignment: .center, spacing: 11) {
-                Group {
-                    if let preview = entry.preview {
-                        Image(nsImage: preview).resizable().scaledToFill()
-                    } else {
-                        Image(systemName: entry.kind.symbol).font(.system(size: 17)).foregroundStyle(accent)
-                    }
+        return HStack(alignment: .center, spacing: 11) {
+            Group {
+                if let preview = entry.preview {
+                    Image(nsImage: preview).resizable().scaledToFill()
+                } else {
+                    Image(systemName: entry.kind.symbol).font(.system(size: 17)).foregroundStyle(accent)
                 }
-                .frame(width: entry.kind == .image ? 76 : 42, height: entry.kind == .image ? 60 : 42)
-                .background(accent.opacity(0.10)).clipShape(RoundedRectangle(cornerRadius: 8))
-                .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("\(entry.kind.rawValue.uppercased())  ·  \(entry.time.formatted(clock))")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .tracking(0.6).foregroundStyle(active ? accent : muted)
-                    Text(entry.title).font(.system(size: 13, weight: .medium))
-                        .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                    if !entry.detail.isEmpty {
-                        Text(entry.detail).font(.system(size: 11)).foregroundStyle(muted).lineLimit(1)
-                    }
-                }
-                if active { Image(systemName: "return").font(.system(size: 12)).foregroundStyle(accent).accessibilityHidden(true) }
             }
-            .padding(9).frame(minHeight: 64)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(active ? .isSelected : [])
-        .help(state.autoPaste && state.canAutoPaste ? "Вставить в предыдущее приложение" : "Вернуть в буфер для ⌘V")
-        Button { state.togglePinned(entry.id) } label: {
+            .frame(width: entry.kind == .image ? 76 : 42, height: entry.kind == .image ? 60 : 42)
+            .background(accent.opacity(0.10)).clipShape(RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 5) {
+                Text("\(entry.kind.rawValue.uppercased())  ·  \(entry.time.formatted(clock))")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .tracking(0.6).foregroundStyle(active ? accent : muted)
+                Text(entry.title).font(.system(size: 13, weight: .medium))
+                    .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                if !entry.detail.isEmpty {
+                    Text(entry.detail).font(.system(size: 11)).foregroundStyle(muted).lineLimit(1)
+                }
+            }
+            if active { Image(systemName: "return").font(.system(size: 12)).foregroundStyle(accent) }
             Image(systemName: pinned ? "pin.fill" : "pin")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(pinned ? accent : muted)
-                .frame(width: 39, height: 42).contentShape(Rectangle())
-        }.buttonStyle(.plain).help(pinLabel).accessibilityLabel(pinLabel)
+                .font(.system(size: 14, weight: .medium)).foregroundStyle(pinned ? accent : muted)
+                .frame(width: 22)
         }
+        .padding(9).frame(minHeight: 64)
         .background(active ? accent.opacity(0.11) : surface, in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(active ? accent.opacity(0.7) : .white.opacity(0.08)).allowsHitTesting(false))
-        .contextMenu {
-            Button("Скопировать без вставки") { state.restore(entry) }
-            Button(pinLabel) { state.togglePinned(entry.id) }
-            Button("Удалить из истории", role: .destructive) { state.remove(entry.id) }
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(active ? accent.opacity(0.7) : .white.opacity(0.08)))
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+        .overlay {
+            CardHitLayer(title: entry.title, pin: pinLabel,
+                         help: state.autoPaste && state.canAutoPaste ? "Вставить запись" : "Вернуть в буфер для ⌘V",
+                         onSelect: { state.selectEntry(entry) },
+                         onPin: { state.togglePinned(entry.id) },
+                         onCopy: { state.restore(entry) },
+                         onRemove: { state.remove(entry.id) })
         }
     }
 
@@ -711,10 +780,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let historyLimitPref = "ClipDeck.historyLimit.v1"
     var previous: NSRunningApplication?
     var lastExternalApp: NSRunningApplication?
+    let rowHitTest = CommandLine.arguments.contains("--row-hit-test")
     let dismissTest = CommandLine.arguments.contains("--dismiss-test")
     let updateTest = CommandLine.arguments.contains("--update-panel-test")
     let aboutTest = CommandLine.arguments.contains("--about-test")
-    var isSmoke: Bool { updateTest || dismissTest || aboutTest || CommandLine.arguments.contains("--smoke-test") }
+    var isSmoke: Bool { rowHitTest || updateTest || dismissTest || aboutTest || CommandLine.arguments.contains("--smoke-test") }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.close = { [weak self] in self?.hide() }
@@ -801,7 +871,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             return nil
         }
-        if updateTest {
+        if rowHitTest {
+            let path = CommandLine.arguments.last!
+            let dir = URL(fileURLWithPath: path, isDirectory: true)
+            let fixture = NSPasteboard.withUniqueName()
+            fixture.setString("Тестовая запись ClipDeck", forType: .string)
+            if let clip = Clip.read(fixture) { model.clips = [clip] }
+            fixture.releaseGlobally()
+            var selected = 0
+            model.selectEntry = { _ in selected += 1 }
+            show()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                func findTargets(in view: NSView) -> CardTargets? {
+                    if let controls = view as? CardTargets { return controls }
+                    return view.subviews.lazy.compactMap { findTargets(in: $0) }.first
+                }
+                var passed = false
+                var hits: [Bool] = []
+                if let content = self.window.contentView, let row = findTargets(in: content) {
+                    row.layoutSubtreeIfNeeded()
+                    let w = row.bounds.width, h = row.bounds.height
+                    let points = [NSPoint(x: 8, y: h/2), NSPoint(x: 86, y: h - 15),
+                                  NSPoint(x: 104, y: h/2), NSPoint(x: w - 61, y: h - 11)]
+                    hits = points.map { point in
+                        (row.hitTest(row.convert(point, to: row.superview)) === row.selectButton)
+                    }
+                    let right = NSPoint(x: w - 17, y: h/2)
+                    let pinHit = row.hitTest(row.convert(right, to: row.superview)) === row.pinButton
+                    row.selectButton.performClick(nil)
+                    row.pinButton.performClick(nil)
+                    passed = w > 300 && hits.allSatisfy { $0 } && pinHit && selected == 1 && self.model.pinned.count == 1
+                    if let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+                        content.cacheDisplay(in: content.bounds, to: bitmap)
+                        try? bitmap.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("row.png"))
+                    }
+                }
+                let report = passed ? "OK | preview, timestamp, title, padding, separate pin" : "FAIL \(hits), selected=\(selected)"
+                try? Data(report.utf8).write(to: dir.appendingPathComponent("result.txt"))
+                NSApp.terminate(nil)
+            }
+        } else if updateTest {
             if let path = CommandLine.arguments.last, path != "--update-panel-test" {
                 let dir = URL(fileURLWithPath: path, isDirectory: true)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
@@ -1059,9 +1168,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
                 matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
             ) { [weak self] _ in
-                // A global monitor only receives events sent to other apps.
-                // No coordinates or button-state sampling is needed.
-                self?.dismissForOutsideInteraction()
+                guard let self, !self.window.frame.contains(NSEvent.mouseLocation) else { return }
+                self.dismissForOutsideInteraction()
             }
         case .pointerExit:
             let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
@@ -1081,6 +1189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func dismissForOutsideInteraction() {
         guard model.dismissMode == .outsideClick, canDismissHistory else { return }
+        if NSEvent.pressedMouseButtons != 0 && window.frame.contains(NSEvent.mouseLocation) { return }
         // The original click still goes to its target; don't steal focus back.
         hide(returnToPrevious: false)
     }

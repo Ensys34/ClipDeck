@@ -1,6 +1,6 @@
 # ClipDeck
 
-**Версия 1.6.2 · macOS 13+ · Swift / SwiftUI / AppKit**
+**Версия 1.6.3 · macOS 13+ · Swift / SwiftUI / AppKit**
 
 Меню истории буфера для macOS по образцу Win+V. Не требует сервера и не отправляет историю по сети.
 
