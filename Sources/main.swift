@@ -56,6 +56,25 @@ private let ink = Color(red: 0.059, green: 0.084, blue: 0.110)
 private let surface = Color(red: 0.103, green: 0.135, blue: 0.177)
 private let muted = Color(red: 0.64, green: 0.72, blue: 0.79)
 
+enum PasteCheck: Equatable {
+    case wait, send, noPermission, newClipboard, targetClosed, noFocus
+}
+
+struct PasteHandoff {
+    private var focusedSamples = 0
+    private var remaining = 16
+
+    mutating func sample(focused: Bool, permission: Bool, clipboardUnchanged: Bool, targetAlive: Bool) -> PasteCheck {
+        guard permission else { return .noPermission }
+        guard clipboardUnchanged else { return .newClipboard }
+        guard targetAlive else { return .targetClosed }
+        if focused { focusedSamples += 1 } else { focusedSamples = 0 }
+        if focusedSamples >= 2 { return .send }
+        remaining -= 1
+        return remaining > 0 ? .wait : .noFocus
+    }
+}
+
 enum DismissMode: String, CaseIterable {
     case outsideClick, pointerExit
 
@@ -597,6 +616,7 @@ struct DeckView: View {
         .background(active ? accent.opacity(0.11) : surface, in: RoundedRectangle(cornerRadius: 11))
         .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(active ? accent.opacity(0.7) : .white.opacity(0.08)).allowsHitTesting(false))
         .contextMenu {
+            Button("Скопировать без вставки") { state.restore(entry) }
             Button(pinLabel) { state.togglePinned(entry.id) }
             Button("Удалить из истории", role: .destructive) { state.remove(entry.id) }
         }
@@ -678,6 +698,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var activeShortcut: Shortcut?
     var generation: UInt32 = 0
     var pasteAttempt = UUID()
+    var pendingPasteHint: String?
     let defaults = UserDefaults.standard
     let keyPref = "ClipDeck.shortcut.v2"
     let pastePref = "ClipDeck.autoPaste.v1"
@@ -993,7 +1014,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if previous == nil, let lastExternalApp, !lastExternalApp.isTerminated {
             previous = lastExternalApp
         }
-        model.feedback = nil
+        model.feedback = pendingPasteHint
+        pendingPasteHint = nil
         pasteAttempt = UUID()
         model.poll()
         if !window.isVisible || !window.isKeyWindow {
@@ -1173,28 +1195,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Yield while ClipDeck is still the active app, before ordering its window out.
             yieldFocus(to: destination)
             hide(returnToPrevious: false)
-            postPaste(to: destination, change: change, token: token, remaining: 12)
+            postPaste(to: destination, change: change, token: token, state: PasteHandoff())
         } else {
             hide()
         }
     }
 
-    private func postPaste(to target: NSRunningApplication, change: Int, token: UUID, remaining: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(90)) { [weak self] in
-            guard let self, self.pasteAttempt == token, !self.window.isVisible, !target.isTerminated,
-                  NSPasteboard.general.changeCount == change, CGPreflightPostEventAccess()
-            else { return }
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier {
-                if remaining > 0 { self.postPaste(to: target, change: change, token: token, remaining: remaining - 1) }
-                return
+    private func showPasteProblem(_ message: String, target: NSRunningApplication) {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        pendingPasteHint = message
+        // Don't steal focus if the user has already moved on to some other app.
+        if front == nil || front == ownPID || front == target.processIdentifier { show() }
+    }
+
+    private func postPaste(to target: NSRunningApplication, change: Int, token: UUID, state: PasteHandoff) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(75)) { [weak self] in
+            guard let self, self.pasteAttempt == token, !self.window.isVisible else { return }
+            let hasFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier
+            var next = state
+            switch next.sample(focused: hasFocus, permission: CGPreflightPostEventAccess(),
+                               clipboardUnchanged: NSPasteboard.general.changeCount == change, targetAlive: !target.isTerminated) {
+            case .wait:
+                self.postPaste(to: target, change: change, token: token, state: next)
+            case .noPermission:
+                self.model.canAutoPaste = false
+                self.showPasteProblem("Автовставка недоступна. Запись в буфере: Esc, затем ⌘V.", target: target)
+            case .newClipboard:
+                self.showPasteProblem("Буфер изменился до вставки. Выбери запись ещё раз.", target: target)
+            case .targetClosed, .noFocus:
+                self.showPasteProblem("Не удалось вернуться в поле ввода. Запись в буфере: вставь через ⌘V.", target: target)
+            case .send:
+                guard let source = CGEventSource(stateID: .combinedSessionState),
+                      let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+                      let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
+                else {
+                    self.showPasteProblem("Не удалось отправить ⌘V. Запись в буфере, её можно вставить вручную.", target: target)
+                    return
+                }
+                down.flags = .maskCommand
+                up.flags = .maskCommand
+                down.postToPid(target.processIdentifier)
+                up.postToPid(target.processIdentifier)
             }
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
-            else { return }
-            down.flags = .maskCommand
-            up.flags = .maskCommand
-            down.postToPid(target.processIdentifier)
-            up.postToPid(target.processIdentifier)
         }
     }
     func applicationWillTerminate(_ notification: Notification) {
@@ -1210,6 +1253,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 func selfTest() {
     testUpdateVersion()
+    var handoff = PasteHandoff()
+    precondition(handoff.sample(focused: true, permission: true, clipboardUnchanged: true, targetAlive: true) == .wait)
+    precondition(handoff.sample(focused: false, permission: true, clipboardUnchanged: true, targetAlive: true) == .wait)
+    precondition(handoff.sample(focused: true, permission: true, clipboardUnchanged: true, targetAlive: true) == .wait)
+    precondition(handoff.sample(focused: true, permission: true, clipboardUnchanged: true, targetAlive: true) == .send)
+    precondition(handoff.sample(focused: true, permission: true, clipboardUnchanged: false, targetAlive: true) == .newClipboard)
+    precondition(handoff.sample(focused: true, permission: false, clipboardUnchanged: true, targetAlive: true) == .noPermission)
+    precondition(handoff.sample(focused: false, permission: true, clipboardUnchanged: true, targetAlive: false) == .targetClosed)
+    var timeout = PasteHandoff()
+    for _ in 1...15 { precondition(timeout.sample(focused: false, permission: true, clipboardUnchanged: true, targetAlive: true) == .wait) }
+    precondition(timeout.sample(focused: false, permission: true, clipboardUnchanged: true, targetAlive: true) == .noFocus)
     let clipBoard = NSPasteboard.withUniqueName()
     defer { clipBoard.releaseGlobally() }
     let history = History(board: clipBoard)
